@@ -57,7 +57,8 @@ last_file_signature: str | None = None  # path + size for files/videos
 # Helpers
 # ==============================================
 console = Console()
-winsound.Beep(1760, 150)  # mandatory beep
+# Short startup beep so you know it launched even under pythonw
+winsound.Beep(1760, 120)
 
 
 def async_beep(freq=1760, duration=150):
@@ -306,35 +307,87 @@ def install_startup() -> None:
 # System tray
 # ==============================================
 
-def create_icon() -> Image.Image:
-    image = Image.new("RGB", (64, 64), (35, 35, 45))
+def create_icon(is_paused: bool = False) -> Image.Image:
+    """
+    Distinct clipboard-style icon.
+    Running  = bright blue board + white lines + green status dot
+    Paused   = muted board + orange status dot
+    """
+    bg = (28, 28, 36)
+    board = (70, 130, 220) if not is_paused else (90, 95, 110)
+    line = (255, 255, 255) if not is_paused else (180, 185, 195)
+    status = (80, 220, 120) if not is_paused else (255, 160, 50)  # green / orange
+
+    image = Image.new("RGBA", (64, 64), (*bg, 255))
     draw = ImageDraw.Draw(image)
-    draw.rectangle((15, 10, 49, 54), fill=(100, 160, 255))
-    draw.rectangle((23, 20, 41, 24), fill="white")
-    draw.rectangle((23, 30, 41, 34), fill="white")
-    draw.rectangle((23, 40, 37, 44), fill="white")
+
+    # Clipboard body
+    draw.rounded_rectangle((14, 10, 50, 56), radius=6, fill=board)
+    # Clip at top
+    draw.rounded_rectangle((24, 4, 40, 14), radius=3, fill=(200, 200, 210))
+    draw.rectangle((28, 7, 36, 11), fill=bg)
+
+    # Content lines
+    draw.rectangle((22, 22, 42, 26), fill=line)
+    draw.rectangle((22, 32, 42, 36), fill=line)
+    draw.rectangle((22, 42, 36, 46), fill=line)
+
+    # Status dot (bottom-right) so you can see running vs paused at a glance
+    draw.ellipse((46, 46, 58, 58), fill=status)
+    draw.ellipse((48, 48, 56, 56), fill=(255, 255, 255) if not is_paused else (40, 40, 45))
+
     return image
 
 
-def toggle_pause(icon, item):
+def status_title() -> str:
+    if paused:
+        return "Clipboard Manager  •  Paused"
+    return "Clipboard Manager  •  Running"
+
+
+def update_tray_appearance() -> None:
+    """Refresh icon image + tooltip so status is obvious under pythonw."""
+    if icon is None:
+        return
+    try:
+        icon.icon = create_icon(is_paused=paused)
+        icon.title = status_title()
+    except Exception:
+        pass
+
+
+def toggle_pause(icon_ref, item):
     global paused
     paused = not paused
-    console.print("[yellow][||][/yellow] Paused" if paused else "[yellow][>][/yellow] Resumed")
+    update_tray_appearance()
+    state = "Paused" if paused else "Resumed"
+    console.print(f"[yellow]{'[||]' if paused else '[>]'}[/yellow] {state}")
+    try:
+        icon_ref.notify(
+            f"Monitoring is now {'paused' if paused else 'active'}",
+            "Clipboard Manager",
+        )
+    except Exception:
+        pass
 
 
-def open_folder(icon, item):
+def open_folder(icon_ref, item):
     os.startfile(str(SAVE_DIR))
 
 
-def exit_program(icon, item):
+def exit_program(icon_ref, item):
     global running
     running = False
-    icon.stop()
+    icon_ref.stop()
 
 
-def startup_action(icon, item):
+def startup_action(icon_ref, item):
     try:
         install_startup()
+        try:
+            icon_ref.notify("Added to Windows Startup", "Clipboard Manager")
+        except Exception:
+            pass
     except Exception as error:
         console.print(f"[X] Startup installation failed: {error}", style="bold red")
 
@@ -369,10 +422,24 @@ def main() -> None:
 
     icon = pystray.Icon(
         "ClipboardManager",
-        create_icon(),
-        "Clipboard Manager",
+        create_icon(is_paused=False),
+        status_title(),
         menu,
     )
+
+    # Show a Windows notification so it's obvious the app launched under pythonw
+    def _notify_started():
+        time.sleep(0.4)  # let the tray icon appear first
+        try:
+            icon.notify(
+                "Running in the system tray. Right-click the icon for options.",
+                "Clipboard Manager",
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_notify_started, daemon=True).start()
+
     try:
         icon.run()
     except KeyboardInterrupt:
