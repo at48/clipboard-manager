@@ -1,4 +1,0 @@
-rich
-pyperclip
-pystray
-Pillow
