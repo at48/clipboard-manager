@@ -10,13 +10,12 @@ import re
 import signal
 import hashlib
 import winsound
-import threading
+import shutil
+from datetime import datetime
+from pathlib import Path
 
 import rich
 from rich.console import Console
-
-from datetime import datetime
-from pathlib import Path
 
 import pyperclip
 import pystray
@@ -26,14 +25,21 @@ from pystray import MenuItem as Item
 # ==============================================
 # Configuration
 # ==============================================
-BEEPS = False # plays a beep every clipboard usage.
+BEEPS = False  # plays a beep every clipboard usage.
 SAVE_DIR = Path.home() / "Documents" / "ClipboardHistory"
 SAVE_DIR.mkdir(parents=True, exist_ok=True)
 
+LOG_FILE = SAVE_DIR / "clipboard_log.txt"
 
-POLL_INTERVAL = .8
+POLL_INTERVAL = 0.8
 MAX_NAME_CHARS = 40
 MAX_PATH_LEN = 259
+
+# Common video extensions (case-insensitive)
+VIDEO_EXTENSIONS = {
+    ".mp4", ".avi", ".mov", ".mkv", ".webm", ".wmv", ".flv",
+    ".m4v", ".mpeg", ".mpg", ".3gp", ".ts", ".m2ts", ".vob",
+}
 
 user32 = ctypes.windll.user32
 
@@ -45,27 +51,43 @@ icon = None
 # Deduplication state
 last_text: str | None = None
 last_image_hash: str | None = None
-
+last_file_signature: str | None = None  # path + size for files/videos
 
 # ==============================================
 # Helpers
 # ==============================================
 console = Console()
-winsound.Beep(1760, 150) # mandatory beep
+winsound.Beep(1760, 150)  # mandatory beep
+
 
 def async_beep(freq=1760, duration=150):
     if not BEEPS:
         return
     threading.Thread(
-        target=winsound.Beep, 
-        args=(freq, duration), 
-        daemon=True
+        target=winsound.Beep,
+        args=(freq, duration),
+        daemon=True,
     ).start()
+
 
 def timestamp(precise: bool = True) -> str:
     if precise:
         return datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
     return datetime.now().strftime("%Y-%m-%d")
+
+
+def log_timestamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def append_log(entry_type: str, details: str) -> None:
+    """Append a line to the main-folder log of copies + timestamps."""
+    line = f"[{log_timestamp()}] {entry_type}: {details}\n"
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError as e:
+        console.print(f"[magenta][X][/magenta] Failed to write log: {e}", style="red")
 
 
 def sanitize_filename(text: str, max_len: int = MAX_NAME_CHARS) -> str:
@@ -87,6 +109,19 @@ def image_hash(image: Image.Image) -> str:
     thumb = image.copy()
     thumb.thumbnail((64, 64))
     return hashlib.md5(thumb.tobytes()).hexdigest()
+
+
+def file_signature(path: Path) -> str:
+    """Simple signature for file deduplication (path + size)."""
+    try:
+        size = path.stat().st_size
+        return f"{path.resolve()}::{size}"
+    except OSError:
+        return str(path.resolve())
+
+
+def is_video(path: Path) -> bool:
+    return path.suffix.lower() in VIDEO_EXTENSIONS
 
 
 def save_text(text: str) -> None:
@@ -113,7 +148,9 @@ def save_text(text: str) -> None:
 
     try:
         filename.write_text(text, encoding="utf-8")
+        preview = text[:60].replace("\n", " ") + ("..." if len(text) > 60 else "")
         console.print(f"[magenta][✓][/magenta] Saved text → [dim white]{filename.name}[/dim white]")
+        append_log("TEXT", f"{filename.name} | {preview}")
         async_beep()
     except OSError as e:
         console.print(f"[magenta][X][/magenta] Failed to save text: {e}", style="red bold")
@@ -138,10 +175,61 @@ def save_image(image: Image.Image) -> None:
     try:
         image.save(filename, "PNG")
         console.print(f"[magenta][✓][/magenta] Saved image → [dim white]{filename.name}[/dim white]")
+        append_log("IMAGE", f"{filename.name} ({image.width}x{image.height})")
         async_beep()
     except OSError as e:
         async_beep(880)
         console.print(f"[magenta][X][/magenta] Failed to save image: {e}")
+
+
+def save_files(paths: list) -> None:
+    """Handle file paths from clipboard (videos and other files)."""
+    global last_file_signature
+
+    if not paths:
+        return
+
+    for raw in paths:
+        try:
+            src = Path(raw)
+            if not src.is_file():
+                continue
+
+            sig = file_signature(src)
+            if sig == last_file_signature:
+                console.print(f"[magenta][^][/magenta] Ignored duplicate file: {src.name}")
+                async_beep(880)
+                continue
+            last_file_signature = sig
+
+            today = get_today_dir()
+            # Preserve original extension and a readable name
+            safe_name = sanitize_filename(src.stem) or "file"
+            dest_name = f"{timestamp()}++{safe_name}{src.suffix.lower()}"
+            dest = today / dest_name
+
+            # Avoid extremely long paths
+            if len(str(dest)) > MAX_PATH_LEN:
+                excess = len(str(dest)) - MAX_PATH_LEN
+                safe_name = safe_name[: max(0, len(safe_name) - excess - 4)]
+                dest_name = f"{timestamp()}++{safe_name}{src.suffix.lower()}"
+                dest = today / dest_name
+
+            shutil.copy2(src, dest)
+
+            kind = "VIDEO" if is_video(src) else "FILE"
+            size_mb = src.stat().st_size / (1024 * 1024)
+            console.print(
+                f"[magenta][✓][/magenta] Saved {kind.lower()} → [dim white]{dest.name}[/dim white]"
+            )
+            append_log(
+                kind,
+                f"{dest.name} ← {src} ({size_mb:.2f} MB)",
+            )
+            async_beep()
+        except Exception as e:
+            console.print(f"[magenta][X][/magenta] Failed to save file {raw}: {e}", style="red")
+            async_beep(880)
 
 
 # ---------------------------------------------------------------------------
@@ -159,8 +247,12 @@ def monitor_clipboard() -> None:
                     last_sequence = sequence
 
                     content = ImageGrab.grabclipboard()
+
                     if isinstance(content, Image.Image):
                         save_image(content)
+                    elif isinstance(content, list):
+                        # List of file paths (common when copying files/videos in Explorer)
+                        save_files(content)
                     else:
                         try:
                             text = pyperclip.paste()
@@ -172,6 +264,7 @@ def monitor_clipboard() -> None:
                 console.print(f"[red][!][/red] Clipboard error: {error}")
 
         time.sleep(POLL_INTERVAL)
+
 
 # ==============================================
 # Windows startup
@@ -228,19 +321,23 @@ def toggle_pause(icon, item):
     paused = not paused
     console.print("[yellow][||][/yellow] Paused" if paused else "[yellow][>][/yellow] Resumed")
 
+
 def open_folder(icon, item):
     os.startfile(str(SAVE_DIR))
+
 
 def exit_program(icon, item):
     global running
     running = False
     icon.stop()
 
+
 def startup_action(icon, item):
     try:
         install_startup()
     except Exception as error:
         console.print(f"[X] Startup installation failed: {error}", style="bold red")
+
 
 def signal_handler(signum, frame):
     global running, icon
@@ -249,9 +346,13 @@ def signal_handler(signum, frame):
     if icon is not None:
         icon.stop()
 
+
 def main() -> None:
-    global icon
+    global icon, running
     signal.signal(signal.SIGINT, signal_handler)
+
+    # Ensure log file exists and note session start
+    append_log("SESSION", "Clipboard Manager started")
 
     monitor = threading.Thread(target=monitor_clipboard, daemon=True)
     monitor.start()
@@ -278,7 +379,9 @@ def main() -> None:
         pass
     finally:
         running = False
+        append_log("SESSION", "Clipboard Manager stopped")
         console.print("[✓] Clipboard Manager stopped", style="purple")
+
 
 if __name__ == "__main__":
     main()
